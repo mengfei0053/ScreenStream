@@ -95,9 +95,10 @@ public interface RgbaPreparation {
     public fun inputAvailable()
 
     /**
-     * Offers [ScreenCaptureProblem.InternalFailure] while admission is open and this preparation is pending or
-     * installed, even if a newer configuration has been requested. A pending preparation still requires [ready]
-     * or [reject].
+     * Offers a terminal failure for this layout only while admission is open and this preparation is pending
+     * or installed, even after a newer request. A pending preparation still requires [ready] or [reject].
+     *
+     * Use [reject] alone when only the preparation attempt failed.
      */
-    public fun reportLayoutFailure(cause: Exception)
+    public fun reportLayoutFailure(failure: InputFailure)
 }

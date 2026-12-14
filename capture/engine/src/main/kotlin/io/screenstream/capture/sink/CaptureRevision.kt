@@ -60,8 +60,9 @@ public class CaptureRevision internal constructor(
     public val status: Status get() = callbacks.readStatus(configRevision, this)
 
     /**
-     * Offers a session-wide terminal failure, even through an obsolete revision. Use [InputFailure] for an
-     * operation failure or [RgbaPreparation.reportLayoutFailure] for a failure of a preparation or layout.
+     * Offers a session-wide terminal failure, even through an obsolete revision. For one operation,
+     * report [InputFailure] through that operation. For a pending or installed layout, use
+     * [RgbaPreparation.reportLayoutFailure].
      */
     public fun reportSessionFailure(problem: ScreenCaptureProblem, cause: Throwable? = null): Unit =
         callbacks.reportSessionFailure(problem, cause)
