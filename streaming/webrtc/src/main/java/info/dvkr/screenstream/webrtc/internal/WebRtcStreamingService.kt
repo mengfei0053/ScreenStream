@@ -36,7 +36,6 @@ import info.dvkr.screenstream.webrtc.settings.WebRtcSettings
 import info.dvkr.screenstream.webrtc.ui.WebRtcError
 import info.dvkr.screenstream.webrtc.ui.WebRtcMainScreenUI
 import info.dvkr.screenstream.webrtc.ui.WebRtcState
-import info.dvkr.screenstream.webrtc.ui.isExpectedEnvironmentIssue
 import info.dvkr.screenstream.webrtc.ui.isStartupPolicyError
 import io.screenstream.analytics.EntryPoint
 import io.screenstream.analytics.SessionKey
@@ -72,8 +71,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.ConnectionSpec
-import okhttp3.OkHttpClient
 import org.koin.core.annotation.Factory
 import org.koin.core.annotation.InjectedParam
 import org.koin.core.component.KoinComponent
@@ -83,7 +80,6 @@ import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection.IceServer
 import java.net.ConnectException
 import java.net.UnknownHostException
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.pow
@@ -108,10 +104,6 @@ internal class WebRtcStreamingService(
     override val instanceId: StreamingModule.InstanceId = managerHandle.instanceId
     private val mutableWebRtcStateFlow = MutableStateFlow(WebRtcState())
     private val environment: WebRtcEnvironment get() = environmentProvider.value
-    private val versionName by lazy {
-        runCatching { service.packageManager.getPackageInfo("com.google.android.gms", 0).versionName }.getOrNull() ?: "-"
-    }
-
     // Worker cleanup can outlive the Android Service.
     private val receiverContext = service.applicationContext
     private val powerManager: PowerManager by lazy { service.application.getSystemService(PowerManager::class.java) }
@@ -120,14 +112,6 @@ internal class WebRtcStreamingService(
     private val handler: Handler by lazy { Handler(looper, this) }
     private val coroutineDispatcher: CoroutineDispatcher by lazy { handler.asCoroutineDispatcher("WebRTC-HT_Dispatcher") }
     private val coroutineScope by lazy { CoroutineScope(SupervisorJob() + coroutineDispatcher) }
-    private val okHttpClient by lazy {
-        OkHttpClient.Builder().connectionSpecs(listOf(ConnectionSpec.RESTRICTED_TLS))
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
-    }
-    private val playIntegrity by lazy { PlayIntegrity(service, environment, okHttpClient, log = log) }
     private val currentError: AtomicReference<WebRtcError?> = AtomicReference(null)
     private val ownerGate = Any()
     private val errorGate = Any()
@@ -334,14 +318,8 @@ internal class WebRtcStreamingService(
 
     internal sealed class InternalEvent(priority: Int) : WebRtcEvent(priority) {
         data object InitState : InternalEvent(Priority.RECOVER_IGNORE)
-        data class GetNonce(val attempt: Int, val forceTokenUpdate: Boolean) : InternalEvent(Priority.RECOVER_IGNORE)
-        data class NonceResult(val result: Result<String>, val attempt: Int, val forceTokenUpdate: Boolean) : InternalEvent(Priority.RECOVER_IGNORE)
-        data class TokenResult(val result: Result<PlayIntegrityToken>, val nonce: String, val attempt: Int, val forceUpdate: Boolean) :
-            InternalEvent(Priority.RECOVER_IGNORE)
-
-        data class GetToken(val nonce: String, val attempt: Int, val forceUpdate: Boolean) : InternalEvent(Priority.RECOVER_IGNORE)
-        data class OpenSocket(val token: PlayIntegrityToken) : InternalEvent(Priority.RECOVER_IGNORE)
-        data class RecoverSignaling(val forceTokenUpdate: Boolean, val reason: String) : InternalEvent(Priority.RECOVER_IGNORE)
+        data object OpenLocalServer : InternalEvent(Priority.RECOVER_IGNORE)
+        data class RecoverSignaling(val reason: String) : InternalEvent(Priority.RECOVER_IGNORE)
         data object StreamCreate : InternalEvent(Priority.RECOVER_IGNORE)
         data class StreamCreated(val streamId: StreamId) : InternalEvent(Priority.RECOVER_IGNORE)
         data object StreamRemoved : InternalEvent(Priority.RECOVER_IGNORE)
@@ -385,9 +363,9 @@ internal class WebRtcStreamingService(
         data class Destroy(val destroyJob: CompletableJob) : InternalEvent(Priority.DESTROY_IGNORE)
     }
 
-    private val passwordVerifier = SocketSignaling.PasswordVerifier { clientId, passwordHash ->
+    private val passwordVerifier = SocketSignaling.PasswordVerifier { streamId, password ->
         log.d("SocketSignaling.PasswordVerifier.isValid")
-        currentStreamPassword.isValid(clientId, currentStreamId, passwordHash)
+        !currentStreamId.isEmpty() && currentStreamId == streamId && !currentStreamPassword.isEmpty() && currentStreamPassword.value == password
     }
 
     private fun requireClientSessionKey(clientId: ClientId, source: String): ClientSessionKey? {
@@ -443,14 +421,9 @@ internal class WebRtcStreamingService(
             sendSocketEvent(InternalEvent.StreamCreate)
         }
 
-        override fun onTokenExpired() {
-            log.v("SocketSignaling.onTokenExpired")
-            sendSocketEvent(InternalEvent.RecoverSignaling(forceTokenUpdate = true, reason = "TokenExpired"))
-        }
-
         override fun onSocketDisconnected(reason: String) {
             log.v("SocketSignaling.onSocketDisconnected", reason)
-            sendSocketEvent(InternalEvent.RecoverSignaling(forceTokenUpdate = false, reason = reason))
+            sendSocketEvent(InternalEvent.RecoverSignaling(reason = reason))
         }
 
         override fun onStreamCreated(streamId: StreamId) {
@@ -546,32 +519,19 @@ internal class WebRtcStreamingService(
         }
     }
 
-    private val networkAvailable = MutableStateFlow(true)
     private val networkRecovery = MutableStateFlow(false)
-    private val networkLock = Any()
-    private val validatedNetworks: MutableSet<Network> = HashSet()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             super.onAvailable(network)
-            val size = synchronized(networkLock) {
-                validatedNetworks.add(network)
-                validatedNetworks.size
-            }
-            val available = size > 0
-            log.d("onAvailable", "validatedNetworks=$size")
-            networkAvailable.value = available
+            log.d("onAvailable", "LAN network available")
+            sendEvent(WebRtcEvent.UpdateState)
         }
 
         override fun onLost(network: Network) {
             super.onLost(network)
-            val size = synchronized(networkLock) {
-                validatedNetworks.remove(network)
-                validatedNetworks.size
-            }
-            val available = size > 0
-            log.d("onLost", "validatedNetworks=$size")
-            networkAvailable.value = available
+            log.d("onLost", "LAN network lost")
+            sendEvent(WebRtcEvent.UpdateState)
         }
     }
 
@@ -604,17 +564,13 @@ internal class WebRtcStreamingService(
 
         connectivityManager.registerNetworkCallback(
             NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build(),
             networkCallback
         )
         networkRegistered = true
 
-        networkAvailable.onEach { available ->
-            log.d("start", "networkAvailable: $available")
-            if (available) sendEvent(InternalEvent.GetNonce(0, false))
-        }.launchIn(coroutineScope)
+        sendEvent(InternalEvent.OpenLocalServer)
 
         webRtcSettings.data.map { it.enableMic }.distinctUntilChanged()
             .onEach { enableMic ->
@@ -749,144 +705,16 @@ internal class WebRtcStreamingService(
 
                 currentError.set(null)
                 networkRecovery.value = false
-                synchronized(networkLock) { validatedNetworks.clear() }
             }
 
-            is InternalEvent.GetNonce -> {
+            is InternalEvent.OpenLocalServer -> {
                 if (destroyPending) {
-                    log.i("GetNonce", "DestroyPending. Ignoring")
-                    return
-                }
-
-                currentError.get()?.let { error ->
-                    if (error !is WebRtcError.NetworkError) {
-                        log.w("GetNonce", "Error present. Ignoring. type=${error.javaClass.simpleName}")
-                        if (error is WebRtcError.PlayIntegrityError && error.isExpectedEnvironmentIssue()) {
-                            log.i("GetNonce", "Expected Play Integrity environment issue. code=${error.code}.")
-                        }
-                        return
-                    }
-                }
-                currentError.set(null)
-
-                val precheckResult = playIntegrity.checkEnvironment()
-                if (precheckResult.isFailure) {
-                    val cause = precheckResult.exceptionOrNull()!!
-                    networkRecovery.value = false
-                    if (cause is WebRtcError.PlayIntegrityError) {
-                        log.i("GetNonce", "Play Integrity precheck failed. code=${cause.code}")
-                        currentError.set(cause)
-                    } else {
-                        log.w("GetNonce", "Play Integrity precheck failed", cause)
-                        currentError.set(WebRtcError.UnknownError(cause))
-                    }
-                    sendEvent(WebRtcEvent.UpdateState)
-                    return
-                }
-
-                val operationEpoch = signalingEpoch
-                playIntegrity.getNonce {
-                    sendEvent(InternalEvent.NonceResult(this, event.attempt, event.forceTokenUpdate), expectedSignalingEpoch = operationEpoch)
-                }
-            }
-
-            is InternalEvent.NonceResult -> {
-                event.result.run {
-                    onSuccess { nonce -> sendEvent(InternalEvent.GetToken(nonce, 0, event.forceTokenUpdate)) }
-                    onFailure { cause ->
-                        if (cause !is WebRtcError.NetworkError) {
-                            networkRecovery.value = false
-                            currentError.set(WebRtcError.UnknownError(cause))
-                            sendEvent(WebRtcEvent.UpdateState)
-                        } else if (cause.isNonRetryable() || event.attempt >= 20) {
-                            if (cause.isConnectivityIssue()) networkAvailable.value = false
-                            networkRecovery.value = false
-                            if (isStreaming()) signalingTerminalError = true
-                            currentError.set(
-                                if (isStreaming()) WebRtcError.SignalingServerUnavailable(cause.message, cause)
-                                else cause
-                            )
-                            sendEvent(WebRtcEvent.UpdateState)
-                        } else {
-                            networkRecovery.value = isStreaming()
-                            val attempt = event.attempt + 1
-                            val delay = min((2000L * (1.1).pow(attempt - 1)).toLong(), 15_000L)
-                            sendEvent(InternalEvent.GetNonce(attempt, event.forceTokenUpdate), delay)
-                        }
-                    }
-                }
-            }
-
-            is InternalEvent.GetToken -> {
-                if (destroyPending) {
-                    log.i("GetToken", "DestroyPending. Ignoring")
-                    return
-                }
-
-                currentError.get()?.let { error ->
-                    if (error !is WebRtcError.PlayIntegrityError || error.isAutoRetryable.not()) {
-                        log.w("GetToken", "Error present. Ignoring. type=${error.javaClass.simpleName}")
-                        return
-                    }
-                }
-                currentError.set(null)
-
-                val operationEpoch = signalingEpoch
-                playIntegrity.getToken(event.nonce, event.forceUpdate) {
-                    sendEvent(InternalEvent.TokenResult(this, event.nonce, event.attempt, event.forceUpdate), expectedSignalingEpoch = operationEpoch)
-                }
-            }
-
-            is InternalEvent.TokenResult -> {
-                event.result.run {
-                    onSuccess { token -> sendEvent(InternalEvent.OpenSocket(token)) }
-                    onFailure { cause ->
-                        when {
-                            cause !is WebRtcError.PlayIntegrityError -> {
-                                log.i("getToken", "Got error. Stopping: ${cause.javaClass.simpleName}")
-                                currentError.set(WebRtcError.UnknownError(cause))
-                                networkRecovery.value = false
-                                sendEvent(WebRtcEvent.UpdateState)
-                            }
-
-                            cause.isAutoRetryable.not() -> {
-                                log.i("getToken", "Got error. Stopping: ${cause.javaClass.simpleName}")
-                                currentError.set(cause)
-                                networkRecovery.value = false
-                                sendEvent(WebRtcEvent.UpdateState)
-                            }
-
-                            event.attempt >= 3 -> {
-                                log.i("getToken", "Got error. Max attempts. Stopping: ${cause.javaClass.simpleName}")
-                                networkAvailable.value = false
-                                networkRecovery.value = false
-                                if (isStreaming()) signalingTerminalError = true
-                                currentError.set(
-                                    if (isStreaming()) WebRtcError.SignalingServerUnavailable(cause.message, cause)
-                                    else cause
-                                )
-                                sendEvent(WebRtcEvent.UpdateState)
-                            }
-
-                            else -> {
-                                log.i("getToken", "Got error. Retrying: ${cause.javaClass.simpleName}")
-                                val attempt = event.attempt + 1
-                                val delay = (5000L * (2.00).pow(attempt - 1)).toLong()
-                                sendEvent(InternalEvent.GetToken(event.nonce, attempt, event.forceUpdate), delay)
-                            }
-                        }
-                    }
-                }
-            }
-
-            is InternalEvent.OpenSocket -> {
-                if (destroyPending) {
-                    log.i("OpenSocket", "DestroyPending. Ignoring")
+                    log.i("OpenLocalServer", "DestroyPending. Ignoring")
                     return
                 }
 
                 if (signalingTerminalError) {
-                    log.i("OpenSocket", "Terminal signaling error is active. Ignoring stale open socket.")
+                    log.i("OpenLocalServer", "Terminal signaling error is active. Ignoring stale open.")
                     return
                 }
 
@@ -895,9 +723,8 @@ internal class WebRtcStreamingService(
                 val socket = Any()
                 signalingSocket = socket
                 signaling = SocketSignaling(
-                    environment, okHttpClient, signalingListener(signalingEpoch, socket), passwordVerifier, log = log
-                )
-                    .apply { openSocket(event.token, versionName) }
+                    environment, signalingListener(signalingEpoch, socket), passwordVerifier, log = log
+                ).apply { startLocalServer() }
             }
 
             is InternalEvent.RecoverSignaling -> {
@@ -925,9 +752,9 @@ internal class WebRtcStreamingService(
 
                 networkRecovery.value = isStreaming()
                 currentError.set(null)
-                val delay = if (attempt == 1) 0L else min((2000L * (1.1).pow(attempt - 2)).toLong(), 15_000L)
-                log.i("RecoverSignaling", "Scheduling signaling recovery. attempt=$attempt delay_ms=$delay")
-                sendEvent(InternalEvent.GetNonce(0, event.forceTokenUpdate), delay)
+                val delay = if (attempt == 1) 0L else min((1000L * (1.2).pow(attempt - 2)).toLong(), 10_000L)
+                log.i("RecoverSignaling", "Scheduling local signaling recovery. attempt=$attempt delay_ms=$delay")
+                sendEvent(InternalEvent.OpenLocalServer, delay)
             }
 
             is InternalEvent.StreamCreate -> {
@@ -1088,23 +915,13 @@ internal class WebRtcStreamingService(
                 }
 
                 if (event.error.retry) {
-                    val forceTokenUpdate = event.error is SocketSignaling.Error.SocketAuthError
-                    sendEvent(
-                        InternalEvent.RecoverSignaling(
-                            forceTokenUpdate = forceTokenUpdate,
-                            reason = event.error.message ?: event.error::class.java.simpleName
-                        )
-                    )
+                    sendEvent(InternalEvent.RecoverSignaling(reason = event.error.message ?: "LocalServerError"))
                     return
                 }
 
-                if (event.error is SocketSignaling.Error.StreamRemoveError) {
-                    streamRecreateInFlight = false
-                }
+                stopStream("SocketSignalingError")
                 signalingTerminalError = true
-                networkRecovery.value = false
-                handler.removeMessages(WebRtcEvent.Priority.RECOVER_IGNORE)
-                currentError.set(WebRtcError.SocketError(event.error.message ?: "Unknown error", event.error.cause))
+                currentError.set(WebRtcError.SocketError(event.error.message, event.error.cause))
             }
 
             is InternalEvent.ConsentNotGranted -> {
@@ -1256,7 +1073,7 @@ internal class WebRtcStreamingService(
                 handler.removeMessages(WebRtcEvent.Priority.START_PROJECTION)
 
                 sendEvent(InternalEvent.InitState)
-                sendEvent(InternalEvent.GetNonce(0, true))
+                sendEvent(InternalEvent.OpenLocalServer)
             }
 
             is InternalEvent.StartStream -> {
@@ -1782,7 +1599,7 @@ internal class WebRtcStreamingService(
         mutableWebRtcStateFlow.value = WebRtcState(
             isBusy = (signaling?.socketId() == null && !networkRecovery.value) || currentStreamId.isEmpty() ||
                     captureAttempt != null || error != null || destroyPending || (!isStreaming() && projection == null),
-            signalingServerUrl = environment.signalingServerUrl,
+            signalingServerUrl = signaling?.currentServerUrl() ?: environment.getLanServerUrl(environment.defaultPort),
             streamId = currentStreamId.value,
             streamPassword = currentStreamPassword.value,
             waitingCastPermission = waitingForPermission,
@@ -1805,12 +1622,11 @@ internal class WebRtcStreamingService(
                 return
             }
             if (error is WebRtcError.NetworkError && (error.cause is UnknownHostException || error.cause is ConnectException) ||
-                error is WebRtcError.PlayIntegrityError && error.isExpectedEnvironmentIssue() || error.isStartupPolicyError()
+                error.isStartupPolicyError()
             ) {
                 log.i("publishError", "type=${error.javaClass.simpleName}")
             } else when (error) {
                 is WebRtcError.NetworkError -> log.e("publishError", "Network request failed: code=${error.code}")
-                is WebRtcError.PlayIntegrityError -> log.e("publishError", "Play Integrity failed: code=${error.code}")
                 is WebRtcError.SocketError, is WebRtcError.SignalingServerUnavailable, is WebRtcError.UnknownError ->
                     log.e("publishError", "type=${error.javaClass.simpleName}, causeType=${error.cause?.javaClass?.simpleName}")
 

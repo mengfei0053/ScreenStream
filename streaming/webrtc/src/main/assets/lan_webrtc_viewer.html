@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>ScreenStream LAN WebRTC</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #151a24;
+    --border: #263042;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+  #app {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+  }
+  #toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  #statusText { font-size: 13px; color: var(--muted); }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button {
+    background: #1f2737; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover { background: #2a3449; border-color: #3b4a66; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: var(--accent-hover); }
+  button.active { background: #1e3a5f; border-color: var(--accent); color: #93c5fd; }
+  #stage {
+    position: relative; flex: 1; display: flex; align-items: center; justify-content: center;
+    background: #000; overflow: hidden;
+  }
+  video {
+    width: 100%; height: 100%; object-fit: contain; background: #000;
+  }
+  video.cover { object-fit: cover; }
+  #statsHud {
+    position: absolute; top: 10px; left: 10px;
+    background: rgba(11, 14, 20, 0.78); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px; padding: 6px 10px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #cbd5e1; pointer-events: none; line-height: 1.5; display: none;
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(11, 14, 20, 0.88); backdrop-filter: blur(4px); padding: 16px;
+  }
+  #overlay.hidden { display: none; }
+  .card {
+    width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 22px; box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  .card h2 { font-size: 17px; margin-bottom: 6px; }
+  .card p { font-size: 13px; color: var(--muted); margin-bottom: 16px; line-height: 1.5; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .field input {
+    width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 14px; font-family: ui-monospace, Menlo, monospace;
+    outline: none;
+  }
+  .field input:focus { border-color: var(--accent); }
+  .errMsg { color: var(--err); font-size: 12px; min-height: 18px; margin-bottom: 10px; }
+  .card button { width: 100%; padding: 10px; font-size: 14px; font-weight: 600; }
+  #waitingBanner {
+    position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: rgba(21, 26, 36, 0.9); border: 1px solid var(--border);
+    padding: 8px 16px; border-radius: 999px; font-size: 13px; color: var(--text);
+    display: none;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <div class="brand">
+      <span id="statusDot" class="dot"></span>
+      <span>ScreenStream 局域网 WebRTC</span>
+      <span id="statusText">未连接</span>
+    </div>
+    <div class="controls">
+      <button id="btnAudio">静音（点击开启声音）</button>
+      <button id="btnFit">适应窗口</button>
+      <button id="btnStats">实时参数</button>
+      <button id="btnFullscreen">全屏</button>
+      <button id="btnReconnect">重连</button>
+    </div>
+  </div>
+  <div id="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="statsHud"></div>
+    <div id="waitingBanner">已连接，等待手机端点击「开始串流」…</div>
+    <div id="overlay">
+      <div class="card">
+        <h2>连接手机屏幕（局域网低延迟）</h2>
+        <p>纯局域网 WebRTC 直连，不经过公网服务器。请输入手机端显示的串流 ID 与密码。</p>
+        <div class="field">
+          <label for="streamIdInput">串流 ID / Stream ID</label>
+          <input id="streamIdInput" type="text" autocomplete="off" placeholder="例如 12345678">
+        </div>
+        <div class="field">
+          <label for="passwordInput">串流密码 / Password</label>
+          <input id="passwordInput" type="password" autocomplete="off" placeholder="6位密码">
+        </div>
+        <div id="errMsg" class="errMsg"></div>
+        <button id="btnConnect" class="primary">立即连接</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const overlay = document.getElementById('overlay');
+  const waitingBanner = document.getElementById('waitingBanner');
+  const statusDot = document.getElementById('statusDot');
+  const statusText = document.getElementById('statusText');
+  const errMsg = document.getElementById('errMsg');
+  const streamIdInput = document.getElementById('streamIdInput');
+  const passwordInput = document.getElementById('passwordInput');
+  const statsHud = document.getElementById('statsHud');
+  const btnConnect = document.getElementById('btnConnect');
+  const btnAudio = document.getElementById('btnAudio');
+  const btnFit = document.getElementById('btnFit');
+  const btnStats = document.getElementById('btnStats');
+  const btnFullscreen = document.getElementById('btnFullscreen');
+  const btnReconnect = document.getElementById('btnReconnect');
+
+  let ws = null;
+  let pc = null;
+  let currentNegotiationId = null;
+  let pendingCandidates = [];
+  let reconnectTimer = null;
+  let pingTimer = null;
+  let statsTimer = null;
+  let showStats = false;
+  let manualClose = false;
+  let lastBytes = 0;
+  let lastBytesTs = 0;
+
+  function setStatus(state, text) {
+    statusDot.className = 'dot ' + (state || '');
+    statusText.textContent = text;
+  }
+
+  function randomAttemptId() {
+    const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let out = '';
+    for (let i = 0; i < 20; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    return out;
+  }
+
+  function closePeer() {
+    if (pc) {
+      try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.close(); } catch (_) {}
+      pc = null;
+    }
+    currentNegotiationId = null;
+    pendingCandidates = [];
+    video.srcObject = null;
+  }
+
+  function closeWs() {
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (ws) {
+      try { ws.onclose = null; ws.onmessage = null; ws.onerror = null; ws.close(); } catch (_) {}
+      ws = null;
+    }
+  }
+
+  function applyLowLatencyHints(peer) {
+    try {
+      for (const r of peer.getReceivers()) {
+        if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+        if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+      }
+    } catch (_) {}
+  }
+
+  async function handleOffer(negotiationAttemptId, sdp) {
+    closePeer();
+    currentNegotiationId = negotiationAttemptId;
+    const peer = new RTCPeerConnection({ iceServers: [] });
+    pc = peer;
+
+    const remoteStream = new MediaStream();
+    video.srcObject = remoteStream;
+
+    peer.ontrack = (ev) => {
+      if (ev.streams && ev.streams[0]) {
+        video.srcObject = ev.streams[0];
+      } else if (ev.track) {
+        remoteStream.addTrack(ev.track);
+      }
+      applyLowLatencyHints(peer);
+      waitingBanner.style.display = 'none';
+      video.play().catch(() => {});
+    };
+
+    peer.onicecandidate = (ev) => {
+      if (ev.candidate && ws && ws.readyState === WebSocket.OPEN && currentNegotiationId === negotiationAttemptId) {
+        ws.send(JSON.stringify({
+          type: 'candidate',
+          negotiationAttemptId,
+          sdpMid: ev.candidate.sdpMid || '',
+          sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
+          candidate: ev.candidate.candidate
+        }));
+      }
+    };
+
+    peer.onconnectionstatechange = () => {
+      const st = peer.connectionState;
+      if (st === 'connected') {
+        applyLowLatencyHints(peer);
+        setStatus('ok', '局域网直连中');
+        waitingBanner.style.display = 'none';
+      } else if (st === 'connecting') {
+        setStatus('warn', '正在建立局域网直连…');
+      } else if (st === 'disconnected' || st === 'failed') {
+        setStatus('warn', '画面连接中断，等待恢复…');
+      }
+    };
+
+    await peer.setRemoteDescription({ type: 'offer', sdp });
+    applyLowLatencyHints(peer);
+
+    const queued = pendingCandidates.splice(0);
+    for (const c of queued) {
+      try { await peer.addIceCandidate(c); } catch (_) {}
+    }
+
+    const answer = await peer.createAnswer();
+    await peer.setLocalDescription(answer);
+
+    if (ws && ws.readyState === WebSocket.OPEN && currentNegotiationId === negotiationAttemptId) {
+      ws.send(JSON.stringify({
+        type: 'answer',
+        negotiationAttemptId,
+        sdp: peer.localDescription.sdp
+      }));
+    }
+  }
+
+  async function handleRemoteCandidates(negotiationAttemptId, list) {
+    if (!pc || currentNegotiationId !== negotiationAttemptId) return;
+    for (const item of list) {
+      const cand = {
+        sdpMid: item.sdpMid || '',
+        sdpMLineIndex: item.sdpMLineIndex ?? 0,
+        candidate: item.candidate || ''
+      };
+      if (pc.remoteDescription && pc.remoteDescription.type) {
+        try { await pc.addIceCandidate(cand); } catch (_) {}
+      } else {
+        pendingCandidates.push(cand);
+      }
+    }
+  }
+
+  function connect() {
+    const streamId = streamIdInput.value.trim();
+    const password = passwordInput.value.trim();
+    if (!streamId || !password) {
+      errMsg.textContent = '请填写串流 ID 和密码';
+      return;
+    }
+    errMsg.textContent = '';
+    manualClose = false;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    closePeer();
+    closeWs();
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${location.host}/ws`;
+    setStatus('warn', '正在连接手机…');
+
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
+
+    socket.onopen = () => {
+      socket.send(JSON.stringify({
+        type: 'join',
+        streamId,
+        password,
+        joinAttemptId: randomAttemptId()
+      }));
+      pingTimer = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 15000);
+    };
+
+    socket.onmessage = async (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      switch (msg.type) {
+        case 'joined':
+          overlay.classList.add('hidden');
+          if (msg.streaming) {
+            setStatus('warn', '已加入，正在等待画面…');
+            waitingBanner.style.display = 'none';
+          } else {
+            setStatus('warn', '已连接（手机尚未开始串流）');
+            waitingBanner.style.display = 'block';
+          }
+          break;
+        case 'stream_start':
+          setStatus('warn', '手机已开始串流，建立连接中…');
+          waitingBanner.style.display = 'none';
+          break;
+        case 'stream_stop':
+          closePeer();
+          setStatus('warn', '手机已停止串流');
+          waitingBanner.style.display = 'block';
+          break;
+        case 'offer':
+          try {
+            await handleOffer(msg.negotiationAttemptId, msg.sdp);
+          } catch (e) {
+            console.error('Offer error:', e);
+            setStatus('err', 'WebRTC 协商失败');
+          }
+          break;
+        case 'candidates':
+          await handleRemoteCandidates(msg.negotiationAttemptId, msg.candidates || []);
+          break;
+        case 'error':
+          manualClose = true;
+          closePeer();
+          closeWs();
+          overlay.classList.remove('hidden');
+          errMsg.textContent = msg.message || '连接被拒绝（请核对串流 ID 与密码）';
+          setStatus('err', '认证失败');
+          break;
+        case 'kicked':
+          manualClose = true;
+          closePeer();
+          closeWs();
+          overlay.classList.remove('hidden');
+          errMsg.textContent = '手机端已断开此连接或更新了密码';
+          setStatus('warn', '已断开');
+          break;
+      }
+    };
+
+    socket.onerror = () => {
+      setStatus('err', '连接异常');
+    };
+
+    socket.onclose = () => {
+      closePeer();
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (!manualClose && overlay.classList.contains('hidden')) {
+        setStatus('warn', '连接已断开，2 秒后自动重连…');
+        reconnectTimer = setTimeout(connect, 2000);
+      }
+    };
+  }
+
+  async function updateStats() {
+    if (!showStats || !pc) {
+      statsHud.style.display = 'none';
+      return;
+    }
+    try {
+      const report = await pc.getStats();
+      let fps = '-', width = '-', height = '-', kbps = '-', rtt = '-', jitter = '-', codec = '';
+      const codecs = {};
+      report.forEach((s) => { if (s.type === 'codec') codecs[s.id] = s.mimeType || ''; });
+      report.forEach((s) => {
+        if (s.type === 'inbound-rtp' && s.kind === 'video') {
+          if (s.framesPerSecond != null) fps = Math.round(s.framesPerSecond);
+          if (s.frameWidth) width = s.frameWidth;
+          if (s.frameHeight) height = s.frameHeight;
+          if (s.jitter != null) jitter = (s.jitter * 1000).toFixed(1) + ' ms';
+          if (s.codecId && codecs[s.codecId]) codec = codecs[s.codecId].replace('video/', '');
+          if (s.bytesReceived != null && s.timestamp) {
+            if (lastBytesTs > 0 && s.timestamp > lastBytesTs) {
+              kbps = Math.round(((s.bytesReceived - lastBytes) * 8) / (s.timestamp - lastBytesTs));
+            }
+            lastBytes = s.bytesReceived;
+            lastBytesTs = s.timestamp;
+          }
+        }
+        if (s.type === 'candidate-pair' && s.state === 'succeeded' && s.nominated) {
+          if (s.currentRoundTripTime != null) rtt = Math.round(s.currentRoundTripTime * 1000) + ' ms';
+        }
+      });
+      statsHud.style.display = 'block';
+      statsHud.textContent = `${width}x${height} @ ${fps} fps | ${codec || 'WebRTC'}\n码率: ${kbps} kbps | RTT: ${rtt} | 抖动: ${jitter}`;
+    } catch (_) {}
+  }
+
+  btnConnect.addEventListener('click', connect);
+  passwordInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
+  btnReconnect.addEventListener('click', () => {
+    if (streamIdInput.value.trim() && passwordInput.value.trim()) connect();
+    else overlay.classList.remove('hidden');
+  });
+
+  btnAudio.addEventListener('click', () => {
+    video.muted = !video.muted;
+    btnAudio.textContent = video.muted ? '静音（点击开启声音）' : '声音已开启';
+    btnAudio.classList.toggle('active', !video.muted);
+    video.play().catch(() => {});
+  });
+
+  btnFit.addEventListener('click', () => {
+    const isCover = video.classList.toggle('cover');
+    btnFit.textContent = isCover ? '填充铺满' : '适应窗口';
+    btnFit.classList.toggle('active', isCover);
+  });
+
+  btnStats.addEventListener('click', () => {
+    showStats = !showStats;
+    btnStats.classList.toggle('active', showStats);
+    if (showStats) {
+      if (!statsTimer) statsTimer = setInterval(updateStats, 1000);
+      updateStats();
+    } else {
+      statsHud.style.display = 'none';
+      if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    }
+  });
+
+  btnFullscreen.addEventListener('click', () => {
+    const el = document.getElementById('stage');
+    if (!document.fullscreenElement) {
+      (el.requestFullscreen || video.requestFullscreen || (() => {})).call(el);
+    } else {
+      document.exitFullscreen().catch(() => {});
+    }
+  });
+
+  async function init() {
+    const params = new URLSearchParams(location.search);
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const qId = params.get('id') || '';
+    const hPass = hashParams.get('p') || '';
+    if (qId) streamIdInput.value = qId;
+    if (hPass) passwordInput.value = hPass;
+
+    if (!streamIdInput.value) {
+      try {
+        const res = await fetch('/api/info', { cache: 'no-store' });
+        if (res.ok) {
+          const info = await res.json();
+          if (info.streamId) streamIdInput.value = info.streamId;
+        }
+      } catch (_) {}
+    }
+
+    if (streamIdInput.value && passwordInput.value) {
+      connect();
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

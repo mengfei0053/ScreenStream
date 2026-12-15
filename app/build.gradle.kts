@@ -44,7 +44,13 @@ android {
         versionCode = 45004
         versionName = "4.5.4"
 
-        ndk.abiFilters.addAll(listOf("armeabi-v7a", "x86", "arm64-v8a", "x86_64"))
+        val requestedAbis = (project.findProperty("abiFilters") as String?)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf("armeabi-v7a", "x86", "arm64-v8a", "x86_64")
+        ndk.abiFilters.addAll(requestedAbis)
     }
 
     androidResources {
@@ -158,7 +164,7 @@ dependencies {
 
     implementation(libs.kermit)
 
-    "PlayStoreImplementation"(projects.streaming.webrtc)
+    implementation(projects.streaming.webrtc)
     "PlayStoreImplementation"(libs.play.app.update)
     "PlayStoreImplementation"(libs.play.app.review)
     "PlayStoreImplementation"(libs.ads.mobile.sdk)

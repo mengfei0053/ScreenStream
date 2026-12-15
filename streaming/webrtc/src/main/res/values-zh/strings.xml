@@ -11,17 +11,17 @@
     <string name="webrtc_error_allow_microphone">允许麦克风</string>
     <string name="webrtc_error_signaling_server_unavailable">无法连接服务器。观看者可能无法加入。</string>
 
-    <string name="webrtc_method_title">WebRTC：全球共享</string>
-    <string name="webrtc_method_summary">通过链接与任何地方的观看者共享屏幕。</string>
-    <string name="webrtc_method_conditions">浏览器观看 · 可选音频 · 需要互联网</string>
-    <string name="webrtc_method_intro">WebRTC 通过互联网将实时视频发送到观看者的浏览器，也可按您的选择发送音频。观看者可通过您的分享链接加入，或使用您的串流 ID 和密码加入。</string>
+    <string name="webrtc_method_title">WebRTC：局域网低延迟</string>
+    <string name="webrtc_method_summary">无需公网服务器，通过局域网超低延迟投屏到浏览器。</string>
+    <string name="webrtc_method_conditions">浏览器观看 · 可选音频 · 纯局域网免公网</string>
+    <string name="webrtc_method_intro">WebRTC 通过手机内置的本地信令与网页服务，直接将实时画面和可选音频超低延迟推送到同局域网内的浏览器，无需外网和第三方服务器。</string>
     <string-array name="webrtc_method_benefits">
-        <item>使用您的串流 ID 和密码，邀请其他网络上的观看者访问 screenstream.io。</item>
+        <item>同局域网（Wi-Fi、热点或 USB 共享网络）下浏览器直接打开手机地址即可低延迟观看。</item>
         <item>视频和音频均已加密，且每个串流都有密码。</item>
         <item>可添加麦克风音频、设备音频或两者。</item>
     </string-array>
     <string-array name="webrtc_method_things_to_know">
-        <item>此设备和每位观看者都需要互联网。</item>
+        <item>无需互联网，只需手机与浏览器处于同一局域网。</item>
         <item>每位观看者都会获得单独的串流，因此观看者越多，上传流量越大。</item>
     </string-array>
 

@@ -27,11 +27,6 @@ internal open class WebRtcEvent(val priority: Int) {
 }
 
 @JvmInline
-internal value class PlayIntegrityToken(val value: String) {
-    override fun toString(): String = "*"
-}
-
-@JvmInline
 internal value class Answer(val description: String) {
     internal fun isEmpty(): Boolean = description.isBlank()
     internal fun asSessionDescription(): SessionDescription = SessionDescription(SessionDescription.Type.ANSWER, description)

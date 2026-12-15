@@ -1,6 +1,13 @@
 ![](docs/images/hero.png)
 # ScreenStream
 
+> **LAN WebRTC Fork Note (`mengfei0053/ScreenStream`)**
+>
+> This fork converts the **WebRTC** mode into a **pure-LAN, low-latency** streaming mode with zero internet or third-party server dependency:
+> - Built-in Ktor CIO HTTP + WebSocket signaling server (`0.0.0.0:8081`, auto-fallback `8081..8091`) and embedded low-latency HTML5 WebRTC viewer (`lan_webrtc_viewer.html`).
+> - Removed public `screenstream.io` signaling, Play Integrity / GMS checks, and public Google STUN fallback (uses LAN Host ICE candidates only + `playoutDelayHint = 0`).
+> - Enabled WebRTC in the ad-free `FDroid` flavor (`./gradlew :app:assembleFDroidDebug`, or pass `-PabiFilters=arm64-v8a` for a smaller single-ABI APK).
+
 ScreenStream is an open-source Android application for streaming your device screen and audio. Use Local mode (MJPEG) or Global mode (WebRTC) to view the stream in a web browser, or use RTSP mode with a compatible RTSP client, server, or player.
 
 The Google Play version supports all modes: **Global mode (WebRTC)**, **Local mode (MJPEG)**, and **RTSP mode**, with ads included.<br>

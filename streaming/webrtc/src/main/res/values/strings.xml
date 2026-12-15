@@ -11,17 +11,17 @@
     <string name="webrtc_error_allow_microphone">Allow microphone</string>
     <string name="webrtc_error_signaling_server_unavailable">Unable to reach the server. Viewers may not be able to join.</string>
 
-    <string name="webrtc_method_title">WebRTC: Worldwide sharing</string>
-    <string name="webrtc_method_summary">Share your screen with viewers anywhere using a link.</string>
-    <string name="webrtc_method_conditions">Browser viewing · Optional audio · Internet required</string>
-    <string name="webrtc_method_intro">WebRTC sends live video, and audio if you choose, to viewers\' browsers over the internet. Viewers join with your share link, or with your stream ID and password.</string>
+    <string name="webrtc_method_title">WebRTC: LAN low-latency</string>
+    <string name="webrtc_method_summary">Ultra-low-latency browser streaming over your local network with no internet required.</string>
+    <string name="webrtc_method_conditions">Browser viewing · Optional audio · Local network only</string>
+    <string name="webrtc_method_intro">WebRTC streams live video and optional audio directly from this device to browsers on your local network via a built-in signaling server. No internet is required.</string>
     <string-array name="webrtc_method_benefits">
-        <item>Invite viewers on other networks to screenstream.io with your stream ID and password.</item>
+        <item>Open the device\'s local address directly in any browser on the same Wi-Fi, hotspot, or USB network.</item>
         <item>Video and audio are encrypted, and each stream has a password.</item>
         <item>Add microphone audio, device audio, or both.</item>
     </string-array>
     <string-array name="webrtc_method_things_to_know">
-        <item>This device and every viewer need internet.</item>
+        <item>This device and viewers must be on the same local network (no internet required).</item>
         <item>Each viewer gets a separate stream, so more viewers use more upload data.</item>
     </string-array>
 

@@ -1,69 +1,65 @@
 package info.dvkr.screenstream.webrtc.internal
 
-import android.os.Build
-import android.os.SystemClock
-import info.dvkr.screenstream.webrtc.internal.SocketSignaling.Payload.ERROR_TOKEN_VERIFICATION_FAILED
+import io.ktor.http.CacheControl
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.cio.CIOApplicationEngine
+import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.defaultheaders.DefaultHeaders
+import io.ktor.server.response.cacheControl
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
 import io.screenstream.shared.logging.Logger
-import io.socket.client.Ack
-import io.socket.client.AckWithTimeout
-import io.socket.client.IO
-import io.socket.client.Socket
-import io.socket.engineio.client.transports.WebSocket
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONArray
-import org.json.JSONException
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection.IceServer
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.seconds
 
 internal class SocketSignaling(
     private val environment: WebRtcEnvironment,
-    private val okHttpClient: OkHttpClient,
     private val eventListener: EventListener,
     private val passwordVerifier: PasswordVerifier,
     private val log: Logger
 ) {
 
     internal fun interface PasswordVerifier {
-        fun isValid(clientId: ClientId, passwordHash: String): Boolean
+        fun isValid(streamId: StreamId, password: String): Boolean
     }
 
     internal sealed class Error(internal val retry: Boolean, internal val log: Boolean) : Exception() {
-        internal class SocketAuthError(override val message: String, retry: Boolean = false) : Error(retry, false) {
-            internal companion object {
-                internal fun fromMessage(message: String): SocketAuthError? {
-                    val error = message.removePrefix("$ERROR_TOKEN_VERIFICATION_FAILED:")
-                    if (message == error) return null // Not this error
-
-                    return when { // Must be identical to server values
-                        error.startsWith("NO_TOKEN_FOUND") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:NO_TOKEN_FOUND")
-                        error.startsWith("EMPTY_PAYLOAD") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:EMPTY_PAYLOAD")
-                        error.startsWith("EMPTY_REQUEST_DETAILS") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:EMPTY_REQUEST_DETAILS")
-                        error.startsWith("REQUEST_DETAILS_WRONG_PACKAGE_NAME") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:REQUEST_DETAILS_WRONG_PACKAGE_NAME")
-                        error.startsWith("INVALID_NONCE") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:INVALID_NONCE", true)
-                        error.startsWith("TOKEN_EXPIRED") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:TOKEN_EXPIRED", true)
-                        error.startsWith("EMPTY_APP_INTEGRITY") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:EMPTY_APP_INTEGRITY")
-                        error.startsWith("WRONG_APP_VERDICT") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:WRONG_APP_VERDICT")
-                        error.startsWith("APP_INTEGRITY_WRONG_PACKAGE_NAME") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:APP_INTEGRITY_WRONG_PACKAGE_NAME")
-                        error.startsWith("APP_INTEGRITY_WRONG_DIGEST") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:APP_INTEGRITY_WRONG_DIGEST")
-                        error.startsWith("EMPTY_DEVICE_INTEGRITY") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:EMPTY_DEVICE_INTEGRITY")
-                        error.startsWith("FAIL_DEVICE_INTEGRITY") -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:FAIL_DEVICE_INTEGRITY")
-                        else -> SocketAuthError("$ERROR_TOKEN_VERIFICATION_FAILED:UNKNOWN_ERROR", true)
-                    }
-                }
-            }
-        }
-
-        internal class SocketCheckError(override val message: String) : Error(false, true)
-        internal class SocketConnectError(override val message: String) : Error(true, false)
-        internal class StreamCreateError(override val message: String, override val cause: Throwable, retry: Boolean = false) : Error(retry, true)
-        internal class StreamRemoveError(override val message: String, override val cause: Throwable, retry: Boolean = false) : Error(retry, true)
-        internal class HostRelayError(override val message: String, override val cause: Throwable, retry: Boolean = false) : Error(retry, true)
+        internal class LocalServerError(override val message: String, override val cause: Throwable? = null, retry: Boolean = true) :
+            Error(retry, true)
     }
 
     internal interface EventListener {
         fun onSocketConnected()
-        fun onTokenExpired()
         fun onSocketDisconnected(reason: String)
         fun onStreamCreated(streamId: StreamId)
         fun onStreamRemoved()
@@ -76,591 +72,333 @@ internal class SocketSignaling(
         fun onError(cause: Error)
     }
 
-    // Must be identical to server values
-    private object Event {
-        const val SOCKET_ERROR = "SOCKET:ERROR"
-        const val STREAM_CREATE = "STREAM:CREATE"
-        const val STREAM_REMOVE = "STREAM:REMOVE"
-        const val STREAM_START = "STREAM:START"
-        const val STREAM_STOP = "STREAM:STOP"
-        const val HOST_OFFER = "HOST:OFFER"
-        const val HOST_CANDIDATE = "HOST:CANDIDATE"
-        const val STREAM_JOIN = "STREAM:JOIN"
-        const val STREAM_LEAVE = "STREAM:LEAVE"
-        const val CLIENT_ANSWER = "CLIENT:ANSWER"
-        const val CLIENT_CANDIDATE = "CLIENT:CANDIDATE"
-        const val REMOVE_CLIENT = "REMOVE:CLIENT"
-    }
+    private data class ViewerConnection(
+        val clientId: ClientId,
+        val joinAttemptId: AttemptId,
+        val session: DefaultWebSocketServerSession,
+        val outbox: Channel<String>,
+    )
 
-    // Must be identical to server values
-    private object Payload {
-        const val WEB_SOCKET_AUTH_TOKEN = "hostToken"
-
-        const val MESSAGE = "message"
-        const val STATUS = "status"
-        const val OK = "OK"
-        const val PROTOCOL_VERSION = "protocolVersion"
-        const val HOST_CREATE_ATTEMPT_ID = "hostCreateAttemptId"
-        const val JOIN_ATTEMPT_ID = "joinAttemptId"
-        const val NEGOTIATION_ATTEMPT_ID = "negotiationAttemptId"
-        const val STREAM_ID = "streamId"
-        const val ICE_SERVERS = "iceServers"
-        const val PASSWORD_HASH = "passwordHash"
-        const val CLIENT_ID = "clientId"
-        const val OFFER = "offer"
-        const val ANSWER = "answer"
-
-        const val CANDIDATES = "candidates"
-        const val CANDIDATE = "candidate"
-        const val SPD_INDEX = "sdpMLineIndex"
-        const val SPD_MID = "sdpMid"
-
-        const val ERROR_EMPTY_OR_BAD_DATA = "ERROR:EMPTY_OR_BAD_DATA"
-        const val ERROR_NO_CLIENT_FOUND = "ERROR:NO_CLIENT_FOUND"
-        const val ERROR_TIMEOUT_OR_NO_RESPONSE = "ERROR:TIMEOUT_OR_NO_RESPONSE"
-        const val ERROR_WRONG_STREAM_PASSWORD = "ERROR:WRONG_STREAM_PASSWORD"
-
-        const val ERROR_TOKEN_VERIFICATION_FAILED = "ERROR:TOKEN_VERIFICATION_FAILED"
-    }
-
-    private fun isRetryableAckStatus(status: String): Boolean =
-        status == Payload.ERROR_TIMEOUT_OR_NO_RESPONSE
+    private val random = SecureRandom()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val destroyed = AtomicBoolean(false)
+    private val viewers = ConcurrentHashMap<ClientId, ViewerConnection>()
 
     @Volatile
-    private var socket: Socket? = null
+    private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
 
-    // Inline Only
-    @Suppress("NOTHING_TO_INLINE")
-    internal inline fun socketId(): String? = socket?.id()
+    @Volatile
+    private var boundPort: Int = environment.defaultPort
 
-    private fun isStaleSocketCallback(currentSocket: Socket, tag: String, requireConnected: Boolean = true): Boolean {
-        if (socket === currentSocket && (!requireConnected || currentSocket.connected())) return false
+    @Volatile
+    private var activeStreamId: StreamId = StreamId.EMPTY
 
-        log.i("SocketSignaling.$tag", "Ignoring stale socket callback: requireConnected=$requireConnected, callbackConnected=${currentSocket.connected()}")
-        return true
+    @Volatile
+    private var streamingActive: Boolean = false
+
+    private val viewerHtml: String by lazy {
+        runCatching {
+            environment.appContext.assets.open("lan_webrtc_viewer.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrElse {
+            "<!doctype html><html><body><h3>ScreenStream LAN WebRTC viewer asset missing</h3></body></html>"
+        }
     }
 
-    init {
-        log.d("SocketSignaling.init")
+    internal fun socketId(): String? = if (!destroyed.get() && server != null) "lan:$boundPort" else null
+
+    internal fun currentServerUrl(): String = environment.getLanServerUrl(boundPort)
+
+    internal fun startLocalServer() {
+        if (destroyed.get()) return
+        scope.launch {
+            var lastFailure: Throwable? = null
+            val startPort = environment.defaultPort
+            for (port in startPort..(startPort + 10)) {
+                if (destroyed.get()) return@launch
+                try {
+                    val created = createKtorServer(port)
+                    created.start(wait = false)
+                    if (destroyed.get()) {
+                        runCatching { created.stop(100, 500) }
+                        return@launch
+                    }
+                    server = created
+                    boundPort = port
+                    log.i("LocalSignaling.start", "LAN WebRTC server listening on 0.0.0.0:$port (${currentServerUrl()})")
+                    eventListener.onSocketConnected()
+                    return@launch
+                } catch (cause: Throwable) {
+                    lastFailure = cause
+                    log.w("LocalSignaling.start", "Port $port unavailable: ${cause.message}")
+                }
+            }
+            if (!destroyed.get()) {
+                eventListener.onError(Error.LocalServerError("Unable to bind local WebRTC signaling port", lastFailure, retry = true))
+            }
+        }
     }
 
-    private fun emitHostRelayWithAck(
-        currentSocket: Socket,
-        socketEvent: String,
-        payload: JSONObject,
-        tag: String,
-        key: NegotiationKey
-    ) {
-        val startedAt = SystemClock.elapsedRealtime()
+    private fun createKtorServer(port: Int): EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration> =
+        embeddedServer(CIO, host = "0.0.0.0", port = port) {
+            install(DefaultHeaders) {
+                header(HttpHeaders.CacheControl, "no-store")
+            }
+            install(WebSockets) {
+                pingPeriod = 15.seconds
+                timeout = 30.seconds
+                maxFrameSize = 2L * 1024L * 1024L
+                masking = false
+            }
+            routing {
+                get("/") {
+                    call.response.cacheControl(CacheControl.NoStore(null))
+                    call.respondText(viewerHtml, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+                }
+                get("/index.html") {
+                    call.response.cacheControl(CacheControl.NoStore(null))
+                    call.respondText(viewerHtml, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+                }
+                get("/api/info") {
+                    val payload = JSONObject()
+                        .put("streamId", activeStreamId.value)
+                        .put("streaming", streamingActive)
+                        .toString()
+                    call.response.cacheControl(CacheControl.NoStore(null))
+                    call.respondText(payload, ContentType.Application.Json.withCharset(Charsets.UTF_8))
+                }
+                webSocket("/ws") {
+                    handleViewerSession(this)
+                }
+            }
+        }
 
-        currentSocket.emit(socketEvent, arrayOf(payload), object : AckWithTimeout(10_000) {
-            override fun onSuccess(args: Array<Any?>?) {
-                if (isStaleSocketCallback(currentSocket, tag)) return
+    private suspend fun handleViewerSession(session: DefaultWebSocketServerSession) {
+        var registered: ViewerConnection? = null
+        val outbox = Channel<String>(capacity = 128)
+        val writerJob = scope.launch {
+            try {
+                for (text in outbox) {
+                    if (!session.isActive) break
+                    session.send(Frame.Text(text))
+                }
+            } catch (_: CancellationException) {
+                // Normal shutdown
+            } catch (cause: Throwable) {
+                log.d("LocalSignaling.writer", "Send failed: ${cause.message}")
+            }
+        }
 
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
-                when (val status = SocketAck.fromAck(args).status) {
-                    Payload.OK -> log.d("SocketSignaling.$tag", "OK, negotiationAttemptId=${key.attemptId}, elapsed_ms=$elapsed")
+        try {
+            for (frame in session.incoming) {
+                if (frame !is Frame.Text) continue
+                val text = frame.readText()
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                when (json.optString("type")) {
+                    "ping" -> outbox.trySend("""{"type":"pong"}""")
 
-                    Payload.ERROR_NO_CLIENT_FOUND -> {
-                        log.d("SocketSignaling.$tag", "$status, negotiationAttemptId=${key.attemptId}, elapsed_ms=$elapsed")
-                        eventListener.onClientNotFound(key, "[$socketEvent]")
+                    "join" -> {
+                        val reqStreamId = StreamId(json.optString("streamId").trim())
+                        val reqPassword = json.optString("password").trim()
+                        val curStreamId = activeStreamId
+                        if (curStreamId.isEmpty()) {
+                            outbox.trySend(
+                                JSONObject().put("type", "error").put("message", "手机端串流尚未就绪").toString()
+                            )
+                            continue
+                        }
+                        if (reqStreamId != curStreamId || !passwordVerifier.isValid(reqStreamId, reqPassword)) {
+                            outbox.trySend(
+                                JSONObject().put("type", "error").put("message", "串流 ID 或密码不正确").toString()
+                            )
+                            continue
+                        }
+                        registered?.let { prev ->
+                            if (viewers.remove(prev.clientId, prev)) {
+                                eventListener.onClientLeave(prev.clientId, prev.joinAttemptId)
+                            }
+                        }
+                        val clientId = ClientId("lan-${generateRandomHex(8)}")
+                        val joinAttemptId = AttemptId.validOrEmpty(json.optString("joinAttemptId")).let {
+                            if (it.isEmpty()) AttemptId.random() else it
+                        }
+                        val conn = ViewerConnection(clientId, joinAttemptId, session, outbox)
+                        registered = conn
+                        viewers[clientId] = conn
+                        outbox.trySend(
+                            JSONObject()
+                                .put("type", "joined")
+                                .put("clientId", clientId.value)
+                                .put("streaming", streamingActive)
+                                .toString()
+                        )
+                        eventListener.onClientJoin(clientId, joinAttemptId, emptyList())
                     }
 
-                    Payload.ERROR_TIMEOUT_OR_NO_RESPONSE -> log.w(
-                        "SocketSignaling.$tag",
-                        "[$socketEvent] => Timeout, negotiationAttemptId=${key.attemptId}, elapsed_ms=$elapsed. Keeping client; ICE state owns recovery.",
-                    )
+                    "answer" -> {
+                        val conn = registered ?: continue
+                        val negotiationAttemptId = AttemptId.validOrEmpty(json.optString("negotiationAttemptId"))
+                        val sdp = json.optString("sdp")
+                        if (!negotiationAttemptId.isEmpty() && sdp.isNotBlank()) {
+                            eventListener.onClientAnswer(conn.clientId, negotiationAttemptId, Answer(sdp))
+                        }
+                    }
 
-                    else -> {
-                        val msg = "[$socketEvent] => $status"
-                        val cause = IllegalStateException("$tag => $status")
-                        log.e("SocketSignaling.$tag", "unexpected ACK status: $status, negotiationAttemptId=${key.attemptId}, elapsed_ms=$elapsed", cause)
-                        eventListener.onError(Error.HostRelayError(msg, cause, retry = isRetryableAckStatus(status)))
+                    "candidate" -> {
+                        val conn = registered ?: continue
+                        val negotiationAttemptId = AttemptId.validOrEmpty(json.optString("negotiationAttemptId"))
+                        val candidateStr = json.optString("candidate")
+                        if (!negotiationAttemptId.isEmpty() && candidateStr.isNotBlank()) {
+                            val sdpMid = json.optString("sdpMid", "")
+                            val sdpMLineIndex = json.optInt("sdpMLineIndex", 0)
+                            eventListener.onClientCandidate(
+                                conn.clientId,
+                                negotiationAttemptId,
+                                IceCandidate(sdpMid, sdpMLineIndex, candidateStr)
+                            )
+                        }
                     }
                 }
             }
-
-            override fun onTimeout() {
-                if (isStaleSocketCallback(currentSocket, tag)) return
-                log.w(
-                    "SocketSignaling.$tag",
-                    "[$socketEvent] => Timeout, negotiationAttemptId=${key.attemptId}, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}. Keeping client; ICE state owns recovery.",
-                )
-            }
-        })
-    }
-
-    @Throws(IllegalArgumentException::class)
-    internal fun openSocket(token: PlayIntegrityToken, gmsVersionName: String) {
-        log.d("SocketSignaling.openSocket")
-
-        require(socket == null)
-
-        val device = "${Build.MANUFACTURER}:${Build.MODEL}:API${Build.VERSION.SDK_INT}:$gmsVersionName"
-        val options = IO.Options.builder()
-            .setReconnection(false) //On Socket.EVENT_DISCONNECT or Socket.EVENT_CONNECT_ERROR or Event.SOCKET_ERROR. Auto or User reconnect
-            .setPath(environment.socketPath).setTransports(arrayOf(WebSocket.NAME))
-            .setAuth(mapOf(Payload.WEB_SOCKET_AUTH_TOKEN to token.value, "device" to device)).build()
-            .apply { callFactory = okHttpClient; webSocketFactory = okHttpClient }
-
-        socket = IO.socket(environment.signalingServerUrl, options).apply {
-            val currentSocket = this
-            on(Socket.EVENT_CONNECT) {
-                if (isStaleSocketCallback(currentSocket, "openSocket.${Socket.EVENT_CONNECT}", false)) return@on
-                log.d("SocketSignaling.${Socket.EVENT_CONNECT}", "Connected")
-                eventListener.onSocketConnected()
-            }
-            on(Socket.EVENT_DISCONNECT) { args -> // Auto reconnect
-                if (isStaleSocketCallback(currentSocket, "openSocket.${Socket.EVENT_DISCONNECT}", false)) return@on
-                val reason = when (val value = args.firstOrNull() as? String) {
-                    "io server disconnect", "io client disconnect", "transport close", "transport error",
-                    "ping timeout", "parse error", "forced close" -> value
-
-                    else -> "Socket disconnected"
+        } catch (_: CancellationException) {
+            // Normal close
+        } catch (cause: Throwable) {
+            log.d("LocalSignaling.ws", "Viewer session ended: ${cause.message}")
+        } finally {
+            outbox.close()
+            writerJob.cancel()
+            registered?.let { conn ->
+                if (viewers.remove(conn.clientId, conn)) {
+                    eventListener.onClientLeave(conn.clientId, conn.joinAttemptId)
                 }
-                log.d("SocketSignaling.${Socket.EVENT_DISCONNECT}", reason)
-                eventListener.onSocketDisconnected(reason)
             }
-            on(Socket.EVENT_CONNECT_ERROR) { args -> // Auto or User reconnect
-                if (isStaleSocketCallback(currentSocket, "openSocket.${Socket.EVENT_CONNECT_ERROR}", false)) return@on
-                log.e("SocketSignaling.${Socket.EVENT_CONNECT_ERROR}", "Socket connection failed")
-                val message = (args?.firstOrNull() as? JSONObject)?.optString(Payload.MESSAGE) ?: ""
-                if (message.startsWith("$ERROR_TOKEN_VERIFICATION_FAILED:TOKEN_EXPIRED")) {
-                    log.d("SocketSignaling.openSocket", "TOKEN_EXPIRED")
-                    eventListener.onTokenExpired()
-                } else if (message.startsWith("$ERROR_TOKEN_VERIFICATION_FAILED:WRONG_APP_VERDICT")) {
-                    log.d("SocketSignaling.openSocket", "WRONG_APP_VERDICT", IllegalStateException("WRONG_APP_VERDICT"))
-                    eventListener.onError(Error.SocketAuthError.fromMessage(message) ?: Error.SocketConnectError("Socket connection failed"))
-                } else
-                    eventListener.onError(Error.SocketAuthError.fromMessage(message) ?: Error.SocketConnectError("Socket connection failed"))
-            }
-            on(Event.SOCKET_ERROR) { args -> // Server always disconnects socket on this event. User reconnect
-                if (isStaleSocketCallback(currentSocket, "openSocket.${Event.SOCKET_ERROR}", false)) return@on
-                val message = when (val status = (args?.firstOrNull() as? JSONObject)?.optString(Payload.STATUS)) {
-                    "SOCKET_CHECK_ERROR:PAYLOAD_TOO_LARGE", "SOCKET_CHECK_ERROR:UNVERIFIED_SOCKET",
-                    "SOCKET_CHECK_ERROR:INVALID_SOCKET_STATE", "SOCKET_CHECK_ERROR:NO_CLIENT_ID",
-                    "SOCKET_CHECK_ERROR:UNKNOWN_CLIENT_EVENT", "SOCKET_CHECK_ERROR:ERROR_LIMIT_REACHED",
-                    "SOCKET_CHECK_ERROR:UNKNOWN_HOST_EVENT", "SOCKET_CHECK_ERROR:ACK_CALLBACK_REQUIRED" -> status
-
-                    else -> "SOCKET_CHECK_ERROR:UNKNOWN_ERROR"
-                }
-                log.e("SocketSignaling.${Event.SOCKET_ERROR}", message)
-                eventListener.onError(Error.SocketCheckError(message))
-                SocketPayload.fromPayload(args, log).sendOkAck()
-            }
-            open()
         }
     }
 
     internal fun sendStreamCreate(streamId: StreamId) {
-        log.d("SocketSignaling.sendStreamCreate", "Creating stream")
-
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        val hostCreateAttemptId = AttemptId.random()
-        val data = runCatching {
-            JSONObject()
-                .put("jwt", JWTHelper.createJWT(environment, streamId.value))
-                .put(Payload.PROTOCOL_VERSION, WEBRTC_PROTOCOL_VERSION)
-                .put(Payload.HOST_CREATE_ATTEMPT_ID, hostCreateAttemptId.value)
-        }
-            .onFailure { eventListener.onError(Error.StreamCreateError("createJWT error: ${it.message}", it)) }
-            .getOrNull() ?: return
-
-        val startedAt = SystemClock.elapsedRealtime()
-        log.d("SocketSignaling.sendStreamCreate", "hostCreateAttemptId=$hostCreateAttemptId")
-
-        currentSocket.emit(Event.STREAM_CREATE, arrayOf(data), object : AckWithTimeout(10_000) {
-            override fun onSuccess(args: Array<Any?>?) { // Callback may never be called
-                val logTag = "sendStreamCreate"
-                if (isStaleSocketCallback(currentSocket, logTag)) return
-
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
-                val ack = SocketAck.fromAck(args)
-                when {
-                    ack.status != Payload.OK -> {
-                        val msg = "[${Event.STREAM_CREATE}] => ${ack.status}"
-                        log.e("SocketSignaling.$logTag", "$msg, hostCreateAttemptId=$hostCreateAttemptId, elapsed_ms=$elapsed")
-                        eventListener.onError(Error.StreamCreateError(msg, IllegalStateException(msg), retry = isRetryableAckStatus(ack.status)))
-                    }
-
-                    ack.streamId.isEmpty() -> {
-                        val msg = "[${Event.STREAM_CREATE}] => StreamId is empty"
-                        log.e("SocketSignaling.$logTag", "$msg, hostCreateAttemptId=$hostCreateAttemptId, elapsed_ms=$elapsed")
-                        eventListener.onError(Error.StreamCreateError(msg, IllegalStateException(msg)))
-                    }
-
-                    else -> {
-                        log.d("SocketSignaling.$logTag", "OK, hostCreateAttemptId=$hostCreateAttemptId, elapsed_ms=$elapsed")
-                        onStreamCreated(currentSocket)
-                        eventListener.onStreamCreated(ack.streamId)
-                    }
-                }
-            }
-
-            override fun onTimeout() {
-                val logTag = "sendStreamCreate"
-                if (isStaleSocketCallback(currentSocket, logTag)) return
-
-                val msg =
-                    "[${Event.STREAM_CREATE}] => Timeout, classification=create_ack_timeout, hostCreateAttemptId=$hostCreateAttemptId, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}"
-                log.w("SocketSignaling.$logTag", msg)
-                currentSocket.off()
-                currentSocket.close()
-                if (socket === currentSocket) socket = null
-                eventListener.onSocketDisconnected(msg)
-            }
-        })
-    }
-
-    private fun onStreamCreated(currentSocket: Socket) {
-        log.d("SocketSignaling.onStreamCreated")
-
-        currentSocket.on(Event.STREAM_JOIN) { args ->
-            if (isStaleSocketCallback(currentSocket, "onStreamCreated.${Event.STREAM_JOIN}")) {
-                SocketPayload.fromPayload(args, log).sendOkAck()
-                return@on
-            }
-            log.v("SocketSignaling.onStreamCreated", "[${Event.STREAM_JOIN}]")
-            val payload = SocketPayload.fromPayload(args, log)
-            if (payload.clientId.isEmpty() || payload.joinAttemptId.isEmpty()) {
-                val msg = "[${Event.STREAM_JOIN}] ClientId or JoinAttemptId is empty"
-                log.e("SocketSignaling.onStreamCreated", msg, IllegalArgumentException("onStreamCreated: $msg"))
-                payload.sendErrorAck(Payload.ERROR_EMPTY_OR_BAD_DATA)
-            } else if (passwordVerifier.isValid(payload.clientId, payload.passwordHash)) {
-                payload.sendOkAck()
-                log.d("SocketSignaling.onStreamCreated", "[${Event.STREAM_JOIN}] OK")
-                eventListener.onClientJoin(payload.clientId, payload.joinAttemptId, payload.iceServers)
-            } else {
-                log.w("SocketSignaling.onStreamCreated", "[${Event.STREAM_JOIN}] Wrong stream password")
-                payload.sendErrorAck(Payload.ERROR_WRONG_STREAM_PASSWORD)
-            }
-        }
-
-        currentSocket.on(Event.CLIENT_ANSWER) { args ->
-            if (isStaleSocketCallback(currentSocket, "onStreamCreated.${Event.CLIENT_ANSWER}")) {
-                SocketPayload.fromPayload(args, log).sendOkAck()
-                return@on
-            }
-            log.v("SocketSignaling.onStreamCreated", "[${Event.CLIENT_ANSWER}]")
-            val payload = SocketPayload.fromPayload(args, log)
-            if (payload.clientId.isEmpty() || payload.negotiationAttemptId.isEmpty() || payload.answer.isEmpty()) {
-                val msg = "[${Event.CLIENT_ANSWER}] ClientId, NegotiationAttemptId or Answer is empty"
-                log.e("SocketSignaling.onStreamCreated", msg, IllegalArgumentException("onStreamCreated: $msg"))
-                payload.sendErrorAck(Payload.ERROR_EMPTY_OR_BAD_DATA)
-            } else {
-                payload.sendOkAck()
-                eventListener.onClientAnswer(payload.clientId, payload.negotiationAttemptId, payload.answer)
-            }
-        }
-
-        currentSocket.on(Event.CLIENT_CANDIDATE) { args ->
-            if (isStaleSocketCallback(currentSocket, "onStreamCreated.${Event.CLIENT_CANDIDATE}")) {
-                SocketPayload.fromPayload(args, log).sendOkAck()
-                return@on
-            }
-            log.v("SocketSignaling.onStreamCreated", "[${Event.CLIENT_CANDIDATE}]")
-            val payload = SocketPayload.fromPayload(args, log)
-            if (payload.clientId.isEmpty() || payload.negotiationAttemptId.isEmpty() || (payload.candidate == null && payload.candidateEnd.not())) {
-                val msg = "[${Event.CLIENT_CANDIDATE}] ClientId, NegotiationAttemptId or Candidate is empty"
-                log.e("SocketSignaling.onStreamCreated", msg, IllegalArgumentException("onStreamCreated: $msg"))
-                payload.sendErrorAck(Payload.ERROR_EMPTY_OR_BAD_DATA)
-            } else if (payload.candidateEnd) {
-                payload.sendOkAck()
-                log.d("SocketSignaling.onStreamCreated", "[${Event.CLIENT_CANDIDATE}] End-of-candidates ignored")
-            } else {
-                payload.sendOkAck()
-                eventListener.onClientCandidate(payload.clientId, payload.negotiationAttemptId, payload.candidate!!)
-            }
-        }
-
-        currentSocket.on(Event.STREAM_LEAVE) { args ->
-            if (isStaleSocketCallback(currentSocket, "onStreamCreated.${Event.STREAM_LEAVE}")) {
-                SocketPayload.fromPayload(args, log).sendOkAck()
-                return@on
-            }
-            log.v("SocketSignaling.onStreamCreated", "[${Event.STREAM_LEAVE}]")
-            val payload = SocketPayload.fromPayload(args, log)
-            if (payload.clientId.isEmpty() || payload.joinAttemptId.isEmpty()) {
-                val msg = "[${Event.STREAM_LEAVE}] ClientId or JoinAttemptId is empty"
-                log.e("SocketSignaling.onStreamCreated", msg, IllegalArgumentException("onStreamCreated: $msg"))
-                payload.sendErrorAck(Payload.ERROR_EMPTY_OR_BAD_DATA)
-            } else {
-                payload.sendOkAck()
-                eventListener.onClientLeave(payload.clientId, payload.joinAttemptId)
-            }
-        }
+        if (destroyed.get()) return
+        val resolved = if (streamId.isEmpty()) StreamId(generateStreamId()) else streamId
+        activeStreamId = resolved
+        eventListener.onStreamCreated(resolved)
     }
 
     internal fun sendStreamRemove() {
-        log.d("SocketSignaling.sendStreamRemove", "Removing stream")
-
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        currentSocket.off(Event.STREAM_JOIN).off(Event.CLIENT_ANSWER).off(Event.CLIENT_CANDIDATE).off(Event.STREAM_LEAVE)
-
-        val startedAt = SystemClock.elapsedRealtime()
-        currentSocket.emit(Event.STREAM_REMOVE, arrayOf(), object : AckWithTimeout(10_000) {
-            override fun onSuccess(args: Array<Any?>?) { // Callback may never be called
-                if (isStaleSocketCallback(currentSocket, "sendStreamRemove")) return
-
-                when (val status = SocketAck.fromAck(args).status) {
-                    Payload.OK -> {
-                        log.d("SocketSignaling.sendStreamRemove", "OK, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
-                        eventListener.onStreamRemoved()
-                    }
-
-                    else -> {
-                        val errorMessage = "[${Event.STREAM_REMOVE}] => $status"
-                        log.w("SocketSignaling.sendStreamRemove", "$errorMessage, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
-                        eventListener.onError(Error.StreamRemoveError(errorMessage, IllegalStateException(errorMessage), retry = isRetryableAckStatus(status)))
-                    }
-                }
-            }
-
-            override fun onTimeout() {
-                if (isStaleSocketCallback(currentSocket, "sendStreamRemove")) return
-
-                val errorMessage =
-                    "[${Event.STREAM_REMOVE}] => Timeout, classification=remove_ack_timeout_or_lost_ack, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}"
-                log.w("SocketSignaling.sendStreamRemove", "$errorMessage. Reconnecting before recreate.")
-                currentSocket.off()
-                currentSocket.close()
-                if (socket === currentSocket) socket = null
-                eventListener.onSocketDisconnected(errorMessage)
-            }
-        })
+        if (destroyed.get()) return
+        streamingActive = false
+        activeStreamId = StreamId.EMPTY
+        disconnectAllViewers("StreamRemoved")
+        eventListener.onStreamRemoved()
     }
 
-    internal fun sendStreamStart(clientKey: ClientSessionKey? = null) {
-        log.d("SocketSignaling.sendStreamStart", "Single client: ${clientKey != null}")
+    internal fun sendStreamStart() {
+        if (destroyed.get()) return
+        streamingActive = true
+        val msg = """{"type":"stream_start"}"""
+        viewers.values.forEach { it.outbox.trySend(msg) }
+    }
 
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        val data = JSONObject().put(Payload.CLIENT_ID, clientKey?.clientId?.value ?: "ALL").apply {
-            clientKey?.let { put(Payload.JOIN_ATTEMPT_ID, it.joinAttemptId.value) }
+    internal fun sendStreamStart(key: ClientSessionKey) {
+        if (destroyed.get()) return
+        streamingActive = true
+        val conn = viewers[key.clientId]
+        if (conn == null || conn.joinAttemptId != key.joinAttemptId) {
+            eventListener.onClientStartNotFound(key, "ViewerDisconnected")
+            return
         }
-        val startedAt = SystemClock.elapsedRealtime()
-
-        currentSocket.emit(Event.STREAM_START, arrayOf(data), object : AckWithTimeout(10_000) {
-            override fun onSuccess(args: Array<Any?>?) {
-                val logTag = "sendStreamStart"
-                if (isStaleSocketCallback(currentSocket, logTag)) return
-
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
-                when (val status = SocketAck.fromAck(args).status) {
-                    Payload.OK -> log.d("SocketSignaling.$logTag", "OK, joinAttemptId=${clientKey?.joinAttemptId}, elapsed_ms=$elapsed")
-
-                    Payload.ERROR_NO_CLIENT_FOUND -> {
-                        log.d("SocketSignaling.$logTag", "$status, joinAttemptId=${clientKey?.joinAttemptId}, elapsed_ms=$elapsed")
-                        clientKey?.let { eventListener.onClientStartNotFound(it, "[${Event.STREAM_START}]") }
-                    }
-
-                    Payload.ERROR_TIMEOUT_OR_NO_RESPONSE -> log.w("SocketSignaling.$logTag", "[${Event.STREAM_START}] => Timeout, elapsed_ms=$elapsed")
-
-                    else -> {
-                        val msg = "[${Event.STREAM_START}] => $status"
-                        val cause = IllegalStateException("sendStreamStart => $status")
-                        log.e("SocketSignaling.$logTag", "Unexpected ACK status: $status, elapsed_ms=$elapsed", cause)
-                        eventListener.onError(Error.HostRelayError(msg, cause, retry = isRetryableAckStatus(status)))
-                    }
-                }
-            }
-
-            override fun onTimeout() {
-                val logTag = "sendStreamStart"
-                if (isStaleSocketCallback(currentSocket, logTag)) return
-                log.w("SocketSignaling.$logTag", "[${Event.STREAM_START}] => Timeout, elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
-            }
-        })
+        conn.outbox.trySend("""{"type":"stream_start"}""")
     }
 
     internal fun sendStreamStop() {
-        log.d("SocketSignaling.sendStreamStop")
-
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        currentSocket.emit(Event.STREAM_STOP, arrayOf(), object : AckWithTimeout(1_000) {
-            override fun onSuccess(args: Array<Any?>?) {
-                val logTag = "sendStreamStop"
-                if (isStaleSocketCallback(currentSocket, logTag)) return
-
-                when (val status = SocketAck.fromAck(args).status) {
-                    Payload.OK -> log.d("SocketSignaling.$logTag", "OK")
-                    else -> log.w("SocketSignaling.$logTag", status, IllegalArgumentException("sendStreamStop => $status"))
-                }
-            }
-
-            override fun onTimeout() {
-                if (isStaleSocketCallback(currentSocket, "sendStreamStop")) return
-                log.w("SocketSignaling.sendStreamStop", "Server response timeout")
-            }
-        })
+        if (destroyed.get()) return
+        streamingActive = false
+        val msg = """{"type":"stream_stop"}"""
+        viewers.values.forEach { it.outbox.trySend(msg) }
     }
 
     internal fun sendHostOffer(key: NegotiationKey, offer: Offer): Boolean {
-        log.d("SocketSignaling.sendHostOffer", "negotiationAttemptId=${key.attemptId}")
-
-        val currentSocket = socket ?: return false
-        if (currentSocket.connected().not()) return false
-
-        val data = JSONObject()
-            .put(Payload.CLIENT_ID, key.clientId.value)
-            .put(Payload.JOIN_ATTEMPT_ID, key.session.joinAttemptId.value)
-            .put(Payload.NEGOTIATION_ATTEMPT_ID, key.attemptId.value)
-            .put(Payload.OFFER, offer.description)
-
-        emitHostRelayWithAck(currentSocket, Event.HOST_OFFER, data, "sendHostOffer", key)
-        return true
+        if (destroyed.get()) return false
+        val conn = viewers[key.clientId]
+        if (conn == null || conn.joinAttemptId != key.session.joinAttemptId) {
+            eventListener.onClientNotFound(key, "ViewerNotFoundForOffer")
+            return false
+        }
+        val payload = JSONObject()
+            .put("type", "offer")
+            .put("negotiationAttemptId", key.attemptId.value)
+            .put("sdp", offer.description)
+            .toString()
+        val ok = conn.outbox.trySend(payload).isSuccess
+        if (!ok) {
+            eventListener.onClientNotFound(key, "OfferSendFailed")
+        }
+        return ok
     }
 
     internal fun sendHostCandidates(key: NegotiationKey, candidates: List<IceCandidate>) {
-        log.d("SocketSignaling.sendHostCandidates", "negotiationAttemptId=${key.attemptId}")
-
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        fun IceCandidate.toJsonObject(): JSONObject =
-            JSONObject().put(Payload.CANDIDATE, sdp).put(Payload.SPD_INDEX, sdpMLineIndex).put(Payload.SPD_MID, sdpMid)
-
-        val data = JSONObject()
-            .put(Payload.CLIENT_ID, key.clientId.value)
-            .put(Payload.JOIN_ATTEMPT_ID, key.session.joinAttemptId.value)
-            .put(Payload.NEGOTIATION_ATTEMPT_ID, key.attemptId.value)
-            .put(Payload.CANDIDATES, JSONArray(candidates.map { it.toJsonObject() }.toTypedArray()))
-
-        emitHostRelayWithAck(currentSocket, Event.HOST_CANDIDATE, data, "sendHostCandidates", key)
+        if (destroyed.get() || candidates.isEmpty()) return
+        val conn = viewers[key.clientId]
+        if (conn == null || conn.joinAttemptId != key.session.joinAttemptId) {
+            eventListener.onClientNotFound(key, "ViewerNotFoundForCandidates")
+            return
+        }
+        val arr = JSONArray()
+        for (c in candidates) {
+            arr.put(
+                JSONObject()
+                    .put("sdpMid", c.sdpMid ?: "")
+                    .put("sdpMLineIndex", c.sdpMLineIndex)
+                    .put("candidate", c.sdp ?: "")
+            )
+        }
+        val payload = JSONObject()
+            .put("type", "candidates")
+            .put("negotiationAttemptId", key.attemptId.value)
+            .put("candidates", arr)
+            .toString()
+        if (!conn.outbox.trySend(payload).isSuccess) {
+            eventListener.onClientNotFound(key, "CandidatesSendFailed")
+        }
     }
 
     internal fun sendRemoveClients(clientIds: List<ClientId>, reason: String) {
-        log.d("SocketSignaling.sendRemoveClients", "Clients: ${clientIds.size}")
-
-        val currentSocket = socket ?: return
-        currentSocket.connected() || return
-
-        if (clientIds.isEmpty()) {
-            log.d("SocketSignaling.sendRemoveClients", "Empty list. Ignoring")
-            return
+        if (clientIds.isEmpty()) return
+        val msg = JSONObject().put("type", "kicked").put("reason", reason).toString()
+        for (id in clientIds) {
+            val conn = viewers.remove(id) ?: continue
+            conn.outbox.trySend(msg)
+            scope.launch {
+                runCatching { conn.session.close(CloseReason(CloseReason.Codes.NORMAL, reason)) }
+            }
         }
-
-        val data = JSONObject()
-            .put(Payload.CLIENT_ID, JSONArray(clientIds.map { it.value }))
-            .put("reason", reason)
-
-        currentSocket.emit(Event.REMOVE_CLIENT, arrayOf(data), object : AckWithTimeout(10_000) {
-            override fun onSuccess(args: Array<Any?>?) { // Callback may never be called
-                if (isStaleSocketCallback(currentSocket, "sendRemoveClients")) return
-
-                when (val status = SocketAck.fromAck(args).status) {
-                    Payload.OK -> log.d("SocketSignaling.sendRemoveClients", "OK")
-                    else -> log.w("SocketSignaling.sendRemoveClients", "Unexpected ACK status: $status", IllegalStateException("sendRemoveClients => $status"))
-                }
-            }
-
-            override fun onTimeout() {
-                if (isStaleSocketCallback(currentSocket, "sendRemoveClients")) return
-
-                log.w("SocketSignaling.sendRemoveClients", "[${Event.REMOVE_CLIENT}] => Timeout")
-            }
-        })
     }
 
     internal fun destroy() {
-        log.d("SocketSignaling.destroy")
-
-        socket?.off()
-        socket?.close()
-        socket = null
+        if (!destroyed.compareAndSet(false, true)) return
+        streamingActive = false
+        disconnectAllViewers("ServerDestroyed")
+        val srv = server
+        server = null
+        scope.launch {
+            runCatching { srv?.stop(150, 800) }
+            scope.cancel()
+        }
     }
 
-    private class SocketAck private constructor(json: JSONObject?) {
-        companion object {
-            fun fromAck(response: Array<Any?>?): SocketAck = SocketAck(response?.firstOrNull() as? JSONObject)
-        }
-
-        val status: String = when (val value = json?.optString(Payload.STATUS)) {
-            Payload.OK, Payload.ERROR_EMPTY_OR_BAD_DATA, Payload.ERROR_NO_CLIENT_FOUND, Payload.ERROR_TIMEOUT_OR_NO_RESPONSE,
-            "ERROR:HANDSHAKE_IN_PROGRESS", "ERROR:JWT_VERIFICATION_FILED", "ERROR:NO_STREAM_ID_SET", "ERROR:STREAM_ID_ALREADY_SET",
-            "ERROR:NO_CLIENT_ID_SET", "ERROR:NO_JWT_SET", "ERROR:BAD_PROTOCOL_VERSION", "ERROR:ROUTE_FAILED" -> value
-
-            else -> "ERROR:UNEXPECTED_ACK_STATUS"
-        }
-
-        val streamId: StreamId = json?.optString(Payload.STREAM_ID)?.let { StreamId(it) } ?: StreamId.EMPTY
-    }
-
-    private class SocketPayload(private val json: JSONObject?, private val ack: Ack?, private val log: Logger) {
-        companion object {
-            fun fromPayload(payload: Array<Any?>?, log: Logger): SocketPayload =
-                SocketPayload(payload?.firstOrNull() as? JSONObject, payload?.lastOrNull() as? Ack, log)
-        }
-
-        val clientId: ClientId by lazy(LazyThreadSafetyMode.NONE) {
-            json?.optString(Payload.CLIENT_ID)?.let { ClientId(it) } ?: ClientId("")
-        }
-
-        val passwordHash: String by lazy(LazyThreadSafetyMode.NONE) {
-            json?.optString(Payload.PASSWORD_HASH) ?: ""
-        }
-
-        val negotiationAttemptId: AttemptId by lazy(LazyThreadSafetyMode.NONE) {
-            AttemptId.validOrEmpty(json?.opt(Payload.NEGOTIATION_ATTEMPT_ID) as? String)
-        }
-
-        val joinAttemptId: AttemptId by lazy(LazyThreadSafetyMode.NONE) {
-            AttemptId.validOrEmpty(json?.opt(Payload.JOIN_ATTEMPT_ID) as? String)
-        }
-
-        val iceServers: List<IceServer> by lazy(LazyThreadSafetyMode.NONE) {
-            json?.optJSONArray(Payload.ICE_SERVERS)?.let { iceServersArray ->
-                (0 until iceServersArray.length()).mapNotNull { i ->
-                    val iceServerJson = iceServersArray.optJSONObject(i) ?: return@mapNotNull null
-                    val urls = iceServerJson.optString("urls").ifBlank { null } ?: return@mapNotNull null
-                    val username = iceServerJson.optString("username").ifBlank { null }
-                    val credential = iceServerJson.optString("credential").ifBlank { null }
-
-                    IceServer.builder(urls).apply {
-                        if (username != null && credential != null) {
-                            setUsername(username)
-                            setPassword(credential)
-                        }
-                    }.createIceServer()
-                }
-            } ?: emptyList()
-        }
-
-        val answer: Answer by lazy(LazyThreadSafetyMode.NONE) {
-            json?.optString(Payload.ANSWER)?.let { Answer(it) } ?: Answer("")
-        }
-
-        val candidate: IceCandidate? by lazy(LazyThreadSafetyMode.NONE) {
-            runCatching {
-                if (candidateEnd) null
-                else json?.getJSONObject(Payload.CANDIDATE)?.toIceCandidate()
+    private fun disconnectAllViewers(reason: String) {
+        val snapshot = viewers.values.toList()
+        viewers.clear()
+        val msg = JSONObject().put("type", "kicked").put("reason", reason).toString()
+        for (conn in snapshot) {
+            conn.outbox.trySend(msg)
+            scope.launch {
+                runCatching { conn.session.close(CloseReason(CloseReason.Codes.NORMAL, reason)) }
             }
-                .onFailure { log.e("SocketSignaling.SocketPayload", "[${Event.CLIENT_CANDIDATE}] Invalid candidate payload") }
-                .getOrDefault(null)
         }
+    }
 
-        val candidateEnd: Boolean by lazy(LazyThreadSafetyMode.NONE) {
-            if (json?.has(Payload.CANDIDATE) != true) return@lazy false
-            val candidateValue = json.opt(Payload.CANDIDATE)
-            candidateValue == null ||
-                    candidateValue == JSONObject.NULL ||
-                    candidateValue == "" ||
-                    (candidateValue is JSONObject && candidateValue.has(Payload.CANDIDATE) && candidateValue.optString(Payload.CANDIDATE).isBlank())
-        }
+    private fun generateStreamId(): String = String(CharArray(8) { ('0' + random.nextInt(10)) })
 
-        fun sendOkAck() = ack?.call(JSONObject().put(Payload.STATUS, Payload.OK))
-
-        fun sendErrorAck(message: String) = ack?.call(JSONObject().put(Payload.STATUS, message))
-
-        @Throws(JSONException::class)
-        private fun JSONObject.toIceCandidate(): IceCandidate =
-            IceCandidate(getString(Payload.SPD_MID), getInt(Payload.SPD_INDEX), getString(Payload.CANDIDATE))
+    private fun generateRandomHex(len: Int): String {
+        val hex = "0123456789abcdef"
+        return String(CharArray(len) { hex[random.nextInt(hex.length)] })
     }
 }

@@ -3,7 +3,6 @@ package info.dvkr.screenstream.webrtc.ui
 import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
-import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode
 import info.dvkr.screenstream.webrtc.R
 import io.screenstream.core.module.StreamingModule
 import kotlin.uuid.Uuid
@@ -33,13 +32,6 @@ internal data class WebRtcState(
 
 @Immutable
 internal sealed class WebRtcError(@field:StringRes open val id: Int, override val message: String? = null) : Throwable() {
-    internal class PlayIntegrityError(
-        val code: Int,
-        val isAutoRetryable: Boolean,
-        override val message: String?,
-        @field:StringRes override val id: Int = R.string.webrtc_error_unspecified
-    ) : WebRtcError(id)
-
     internal class NetworkError(
         val code: Int,
         override val message: String?,
@@ -82,14 +74,3 @@ internal fun WebRtcError.isStartupPolicyError(): Boolean =
             this is WebRtcError.ProjectionAcquireRejected ||
             this is WebRtcError.AudioPermissionRequired ||
             this is WebRtcError.AudioStartBlocked
-
-internal fun WebRtcError.PlayIntegrityError.isExpectedEnvironmentIssue(): Boolean = when (code) {
-    StandardIntegrityErrorCode.PLAY_STORE_NOT_FOUND,
-    StandardIntegrityErrorCode.PLAY_STORE_VERSION_OUTDATED,
-    StandardIntegrityErrorCode.PLAY_SERVICES_NOT_FOUND,
-    StandardIntegrityErrorCode.PLAY_SERVICES_VERSION_OUTDATED,
-    StandardIntegrityErrorCode.API_NOT_AVAILABLE,
-    StandardIntegrityErrorCode.CANNOT_BIND_TO_SERVICE -> true
-
-    else -> false
-}

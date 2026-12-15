@@ -51,7 +51,7 @@ internal class WebRtcClient(
 
     private enum class State { CREATED, PENDING_OFFER, LOCAL_OFFER_SET }
 
-    private val rtcConfig = RTCConfiguration(iceServers.ifEmpty { defaultIceServers }).apply {
+    private val rtcConfig = RTCConfiguration(iceServers).apply {
         tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
     }
     private val pendingCandidatesLock = Any()
@@ -143,7 +143,7 @@ internal class WebRtcClient(
                 }
                 if (it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO) it.setCodecPreferences(audioCodecs)
             }
-            // TODO setBitrate(200_000, 2_000_000, 4_000_000)
+            setBitrate(500_000, 3_500_000, 8_000_000)
         }
         peerConnection = currentPeerConnection
 
@@ -646,14 +646,6 @@ internal class WebRtcClient(
     private companion object {
         private const val MAX_QUEUED_CANDIDATES = 128
 
-        @JvmStatic
-        private val defaultIceServers
-            get() = sequenceOf(
-                "stun:stun.l.google.com:19302",
-                "stun:stun1.l.google.com:19302",
-                "stun:stun2.l.google.com:19302",
-                "stun:stun3.l.google.com:19302",
-                "stun:stun4.l.google.com:19302",
-            ).shuffled().take(2).map { IceServer.builder(it).createIceServer() }.toList()
+
     }
 }

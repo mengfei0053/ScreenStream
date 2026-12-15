@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.androidLibrary)
     alias(libs.plugins.kotlin.compose)
@@ -23,26 +21,11 @@ android {
 
     defaultConfig {
         minSdk = rootProject.extra["minSdkVersion"] as Int
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     buildFeatures {
-        buildConfig = true
         compose = true
-    }
-
-    val localProps = Properties()
-    File(rootProject.rootDir, "local.properties").apply { if (exists() && isFile) inputStream().use { localProps.load(it) } }
-
-    buildTypes {
-        debug {
-            buildConfigField("String", "SIGNALING_SERVER", localProps.getProperty("SIGNALING_SERVER_DEV", "\"\""))
-            buildConfigField("String", "CLOUD_PROJECT_NUMBER", localProps.getProperty("CLOUD_PROJECT_NUMBER_DEV", "\"\""))
-        }
-
-        release {
-            buildConfigField("String", "SIGNALING_SERVER", localProps.getProperty("SIGNALING_SERVER_RELEASE", "\"\""))
-            buildConfigField("String", "CLOUD_PROJECT_NUMBER", localProps.getProperty("CLOUD_PROJECT_NUMBER_RELEASE", "\"\""))
-        }
     }
 }
 
@@ -68,17 +51,10 @@ dependencies {
     implementation(libs.koin.compose)
     implementation(libs.koin.annotations)
 
-    implementation(libs.play.services.base)
-    implementation(libs.play.integrity)
-    implementation(libs.socket)
-    implementation(libs.engine.io.client)
-    implementation(libs.okhttp)
-
-    constraints {
-        addProvider("implementation", libs.okio) {
-            because("OkHttp requests Okio 3.18.1. Okio 3.18.2 restores Base64 padding compatibility.")
-        }
-    }
+    implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.core)
+    implementation(libs.ktor.server.default.headers)
+    implementation(libs.ktor.server.websockets)
 }
 
 configurations.all {
